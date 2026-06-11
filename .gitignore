@@ -1,0 +1,24 @@
+# Weight / model artifacts (not part of public RTL release)
+hardware_sim/weights/*.coe
+hardware_sim/weights/*.mem
+
+# Simulation build outputs
+hardware_sim/build_run_xsim/
+*.jou
+*.log
+*.pb
+*.vcd
+tb_key_report.txt
+
+# Vivado generated trees
+build/
+*.xpr
+*.runs/
+*.cache/
+*.hw/
+*.ip_user_files/
+
+# Python / OS
+__pycache__/
+.DS_Store
+Thumbs.db

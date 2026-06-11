@@ -1,0 +1,166 @@
+CNN 加速器硬件模块与参数说明
+
+本文档说明 hardware_sim/rtl/ 中各 Verilog 模块的职责、主要端口与参数含义，
+并对卷积控制、全连接控制、随机乘加链、MAC 与对齐等关键路径做简要分析。
+
+与交付包其他说明的关系：工程目录、脚本命令、权重与仿真输出位置见交付包根目录的 PACKAGE_README.txt 与 USAGE.txt。
+
+文件编码：UTF-8。
+
+1. 总体数据流
+
+图像 RAM -> Conv_Engine_Ctrl（按 3x3 窗口读特征）-> 256bit 特征总线
+-> Weight_Feature_Align（与权重对齐）-> Parallel_Mult_32（32 路并行 SC/PE）
+-> MAC_RELU（树加 + 偏置 + 移位 + ReLU/饱和）
+-> MaxPool（卷积后）-> 中间 RAM -> FC 层 -> FC2 logits -> Top 内 argmax -> prediction
+
+权重由 ROM_Weight_Reader（blk_mem_gen_0）按行读出，每行 256bit，对应 32 个 int8 权重。
+偏置由 Bias_LUT 按当前层与通道/神经元索引给出。
+
+2. 全局常量：cnn_constants.vh
+
+该头文件被 hsc_cnn_top、Bias_LUT 及测试平台引用，需与权重导出脚本保持一致。
+
+主要常量含义：
+CNN_S_IDLE 到 CNN_S_RESULT：顶层 FSM 状态。
+CNN_WROM_C1_BASE 等：各层权重在 256bit 行寻址 ROM 中的起始地址。
+CNN_MAC_SHIFT_CONV1 等：每层 MAC 后算术右移位数。
+CNN_RAM_*_DEPTH：片上 RAM 深度。
+CNN_DUMP_*_BYTES：调试导出字节数。
+
+3. 顶层模块：hsc_cnn_top
+
+作用：
+整网调度，多路 RAM 接口，启动卷积和全连接引擎，连接池化与 MAC，
+在 FC2 阶段对 10 类 logit 计算 argmax 得到 prediction，并输出 all_done。
+
+主要端口：
+clk, rst_n：时钟和异步低复位。
+start：启动一次完整推理。
+img_write_en, img_write_addr, img_write_data：写输入图像 RAM。
+all_done：推理完成标志。
+prediction：类别输出（0 到 9）。
+
+内部要点：
+state 决定当前层，并选择 RAM、ROM 基址和 MAC 移位参数。
+Weight_Feature_Align 的 clear_pipe 在层切换时清流水，避免跨层污染。
+relu_en 在 FC2 关闭，输出有符号 logit；其余层启用 ReLU。
+
+4. 卷积引擎控制：Conv_Engine_Ctrl
+
+作用：
+遍历输出像素和输入通道，从特征 RAM 按 3x3 邻域顺序取数，
+每 32 字节凑一批触发一次 MAC，并驱动 ROM 地址读取相应权重行。
+
+关键信号：
+layer_idx：区分 Conv1 和 Conv2。
+weight_base_addr：当前层权重基址。
+f_bus_out：32x8bit 特征总线。
+mac_calc_en, mac_last_calc：MAC 启动与最后一块标志。
+layer_done：本层结束。
+
+说明：
+同步 RAM 读取有 1 拍延迟，因此控制器采用 FETCH_WAIT/FETCH_NEXT 机制锁存数据。
+
+5. 全连接引擎控制：FC_Engine_Ctrl
+
+作用：
+按神经元和输入维度线性读 RAM，按 32 字节分块驱动 MAC。
+
+说明：
+与卷积控制器共用同类握手逻辑和 RAM 延迟处理策略。
+
+6. 权重 ROM：ROM_Weight_Reader
+
+作用：
+封装 blk_mem_gen_0，按行地址读出 256bit 权重。
+
+端口：
+addr_in：ROM 行地址。
+weights_out：256bit 权重数据。
+
+7. 偏置查找：Bias_LUT
+
+作用：
+根据 state 和 conv_ch 或 fc_neuron 输出当前 MAC 所需有符号 8bit 偏置。
+更换模型后需同步更新偏置表。
+
+8. 权重与特征对齐：Weight_Feature_Align
+
+作用：
+对 conv_mac_en、fc_mac_en、last_calc 进行固定拍数延迟，
+保证权重、特征、使能信号在 Parallel_Mult_32 和 MAC_RELU 输入端时序一致。
+
+9. 并行乘法核：Parallel_Mult_32
+
+参数：
+PE_COUNT，默认 32。
+
+作用：
+在 calc_en 窗口内运行 16 拍随机乘加，结束时输出 DATA_VALID，
+表示 32 路部分积就绪并可送入 MAC 树归约。
+
+10. 随机数与编码：lfsr_4bit，HSC_Encoder
+
+lfsr_4bit：
+4 位 LFSR，仅在有效计算窗口步进。
+
+HSC_Encoder：
+将 8bit 特征拆为高低 4bit，与随机数比较后生成编码信号。
+
+11. 处理单元：PE
+
+作用：
+在 16 拍窗口内累加单通道随机乘加增量，并在窗口末输出该通道部分积。
+
+12. 多周期 MAC 与激活：MAC_RELU
+
+作用：
+将 32 路 16bit 部分积做树形归约，加偏置，算术右移缩放，
+再根据 relu_en 执行 ReLU 或有符号饱和。
+
+关键信号：
+last_calc：当前输出点最后一块，触发输出并清累加器。
+shift_bits：每层缩放位数。
+
+13. 2x2 最大池化：MaxPool_2x2
+
+参数：
+IMG_W，输入特征图宽度。
+
+作用：
+对 2x2 窗口取最大值，仅在对应卷积状态下工作。
+
+14. 简单双口 RAM：Simple_DualPort_RAM
+
+参数：
+DEPTH，ADDR_W。
+
+行为：
+同步读写。读口在有效使能下于时钟沿后更新输出。
+
+15. 模块依赖关系
+
+hsc_cnn_top
+包含：
+Simple_DualPort_RAM x4
+Conv_Engine_Ctrl
+FC_Engine_Ctrl
+ROM_Weight_Reader
+Bias_LUT
+Weight_Feature_Align
+Parallel_Mult_32
+lfsr_4bit
+HSC_Encoder
+PE
+MAC_RELU
+MaxPool_2x2 x2
+
+16. 与软件协同注意事项
+
+若修改 cnn_constants.vh 的移位量、ROM 基址或状态编码，
+需同步重导权重和偏置并做一致性检查。
+
+RTL-like 参考与纯整数 hw-like 参考不可混用为同一黄金标准。
+
+若模块端口后续有变更，请以 hardware_sim/rtl/*.v 为准并同步更新本说明。
